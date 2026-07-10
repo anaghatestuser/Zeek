@@ -1,55 +1,67 @@
 // See the file "COPYING" in the main distribution directory for copyright.
 
-// An opinionated cluster-layout.zeek generator for single and multi host
-// cluster deployments. The Zeek workers do not have ports allocated. For the
-// multi-host use-case, expects -C /etc/zeek/cluster and will assemble a
-// cluster-layout based on the files in that directory. For the single-host
-// use-case, expects the individual process counts as individual arguments,
-// or giving a /etc/zeek/zeek.conf file to -C.
+// An opinionated and zero-dependency cluster-layout.zeek generator for single
+// and multi-host Zeek deployments. Workers do not get ports allocated.
+// Supports the multi-host use-case via -C /etc/zeek/cluster and will assemble
+// a cluster-layout based on per-host <hostname>.zeek.conf files in the given
+// directory. You must name the directory "cluster". That's the convention.
+//
+// For the single host use-case, expects the individual process counts as
+// individual arguments, or passing it a /etc/zeek/zeek.conf via -C.
 //
 // The cluster-layout.zeek content is produced on stdout or written to the
 // path given to the -o flag.
 //
-// Usage:
+// Usage Examples:
 //
-//     zeek-cluster-layout-generator -L <loggers> -P <proxies> -W <workers>
+//     $ zeek-cluster-layout-generator -L <loggers> -P <proxies> -W <workers>
 //         -a <listen_address> -p <listen_port>
 //         -m <metrics_port> -b <metrics_address>
 //         [-o outfile]
 //
-//     zeek-cluster-layout-generator -C /etc/zeek/cluster [-o outfile]
+//     The -W flag also accepts a tagged from like -W 'eth0:2 eth1:4' that
+//     will include eth eth0 and eth1 "tags" in the cluster node name. The
+//     number following the colon is the number of workers.
 //
-//     zeek-cluster-layout-generator -C /etc/zeek/zeek.conf [-o outfile]
+//     Setting the metrics_port to 0 will allocate only use port 0/tcp.
+//
+//     # Create layout from a single host zeek.conf file
+//     $ zeek-cluster-layout-generator -C /etc/zeek/zeek.conf [-o outfile]
+//
+//     # Create cluster layout from a multi-host cluster configuration directory
+//     $ zeek-cluster-layout-generator -C /etc/zeek/cluster [-o outfile]
 //
 #include <unistd.h>
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <ostream>
 #include <regex>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "zeek-cluster-config.h"
 
 namespace {
 
-int checked_strtoul(int opt, const char* v) {
-    const char* expected_end = v + std::strlen(v);
-    char* end;
-    auto r = std::strtoul(v, &end, 10);
-    if ( end != expected_end ) {
+int checked_stoi(int opt, const char* v) {
+    const char* last = v + std::strlen(v);
+    int result;
+
+    auto r = std::from_chars<int>(v, last, result);
+    if ( r.ec != std::errc{} || r.ptr != last || result < 0 ) {
         std::fprintf(stderr, "invalid numeric value for %c: %s\n", opt, v);
         std::exit(1);
     }
 
-    return r;
+    return result;
 }
 
 /**
@@ -91,8 +103,8 @@ public:
     void Done() {
         lines.emplace_back("};");
         lines.emplace_back("");
-        lines.emplace_back("redef Cluster::manager_is_logger = " + std::string(total_loggers > 0 ? "F" : "T") + ";");
-
+        lines.emplace_back(total_loggers > 0 ? "redef Cluster::manager_is_logger = F;" :
+                                               "redef Cluster::manager_is_logger = T;");
         lines.emplace_back("");
         lines.emplace_back("@load base/frameworks/telemetry/options");
         lines.emplace_back("");
@@ -142,8 +154,8 @@ public:
      * that allows to have worker-{tag}-{index} style names.
      */
     void AddWorkers(ClusterLayoutOptions& opts) {
-        if ( std::ranges::all_of(opts.workers.begin(), opts.workers.end(), [](auto c) { return std::isdigit(c); }) ) {
-            int workers = checked_strtoul('W', opts.workers.c_str());
+        if ( std::ranges::all_of(opts.workers, [](auto c) { return std::isdigit(c); }) ) {
+            int workers = checked_stoi('W', opts.workers.c_str());
             for ( int i = 1; i <= workers; i++ )
                 AddNode("worker-" + std::to_string(i), "WORKER", opts.address, opts.NextMetricsPort());
         }
@@ -157,12 +169,14 @@ public:
             std::replace(workers_optarg.begin(), workers_optarg.end(), ',', ' ');
 
             std::cmatch cmatch;
-            std::regex re_tag_workers("\\s*([-_0-9a-z]+):([0-9]+)\\s*");
+            std::regex re_tag_workers("^([-_0-9a-z]+):([0-9]+)( |$)");
+            std::string tail;
             const char* p = workers_optarg.c_str();
             while ( std::regex_search(p, cmatch, re_tag_workers) ) {
                 std::string tag = cmatch[1].str();
                 std::string nstr = cmatch[2].str();
-                int n = checked_strtoul('W', nstr.c_str());
+                tail = cmatch[3].str(); // remember for error checking
+                int n = checked_stoi('W', nstr.c_str());
 
                 for ( int i = 1; i <= n; i++ )
                     AddNode("worker-" + tag + "-" + std::to_string(i), "WORKER", opts.address, opts.NextMetricsPort());
@@ -170,7 +184,7 @@ public:
                 p += cmatch.length();
             }
 
-            if ( *p ) {
+            if ( *p || ! tail.empty() ) {
                 std::fprintf(stderr, "-W invalid: '%s'\n", opts.workers.c_str());
                 std::exit(1);
             }
@@ -189,10 +203,12 @@ private:
 
 void usage(const char* prog) {
     fprintf(stdout,
-            "Usage: %s -C /etc/zeek/cluster | "
-            "-L <loggers> -P <proxies> -W <workers> -a <address> -p <port> "
-            "-m <metrics_port> -b <metrics_address> [-o <outfile>]\n",
-            prog);
+            "Usage:\n\n"
+            "    %s -L <loggers> -P <proxies> [-W <workers> | -W <iface1>:<workers1>,<iface2>:<workers2>,...]"
+            " -a <address> -p <port> -m <metrics_port> -b <metrics_address> [-o <outfile>]\n"
+            "    %s -C /etc/zeek/zeek.conf [-o <outfile>]\n"
+            "    %s -C /etc/zeek/cluster [-o <outfile>]\n",
+            prog, prog, prog);
 }
 
 } // namespace
@@ -204,18 +220,19 @@ int main(int argc, char* argv[]) {
     std::string out = "-";
     opterr = 0;
 
-    while ( int c = getopt(argc, argv, "hC:L:P:W:a:p:m:b:o:") ) {
+    int c;
+    while ( (c = getopt(argc, argv, "hC:L:P:W:a:p:m:b:o:")) != -1 ) {
         if ( c < 0 )
             break;
 
         switch ( c ) {
             case 'C': config_or_cluster = optarg; break;
-            case 'L': opts.loggers = checked_strtoul(c, optarg); break;
-            case 'P': opts.proxies = checked_strtoul(c, optarg); break;
+            case 'L': opts.loggers = checked_stoi(c, optarg); break;
+            case 'P': opts.proxies = checked_stoi(c, optarg); break;
             case 'W': opts.workers = optarg; break;
             case 'a': opts.address = optarg; break;
-            case 'p': opts.port = checked_strtoul(c, optarg); break;
-            case 'm': opts.metrics_port = checked_strtoul(c, optarg); break;
+            case 'p': opts.port = checked_stoi(c, optarg); break;
+            case 'm': opts.metrics_port = checked_stoi(c, optarg); break;
             case 'b': opts.metrics_address = optarg; break;
             case 'o': out = optarg; break;
             case 'h': usage(argv[0]); std::exit(0);
@@ -258,7 +275,7 @@ int main(int argc, char* argv[]) {
             std::regex re_conf("[a-z0-9][-a-z0-9_]*\\.zeek\\.conf$");
 
             auto dir = std::filesystem::path(config_or_cluster);
-            if ( dir.filename().empty() ) // strip trailing slash
+            if ( dir.filename().empty() ) // strip trailing slash, can only be one.
                 dir = dir.parent_path();
 
             if ( dir.filename() != "cluster" ) {
@@ -340,10 +357,11 @@ int main(int argc, char* argv[]) {
 
     std::ofstream os(out, std::ios::trunc);
     if ( ! os.is_open() ) {
-        std::fprintf(stderr, "failed to open %s: %s\n", out.c_str(), std::strerror(errno));
+        std::error_code ec{errno, std::system_category()};
+        std::fprintf(stderr, "failed to open %s: %s\n", out.c_str(), ec.message().c_str());
         std::exit(1);
     }
 
     layout.Print(os);
     return 0;
-} // namespace
+}
