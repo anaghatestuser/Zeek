@@ -75,3 +75,38 @@ traffic at the frame level, or a system for storing traffic in packet capture
 (PCAP) form. Rather, Zeek sits at the “happy medium” representing compact yet
 high fidelity network logs, generating better understanding of network traffic
 and usage.
+
+Zeek is Not an Inline Enforcement System
+----------------------------------------
+
+By default, Zeek operates passively. It is important to clarify that Zeek
+does not provide any inline enforcement capabilities. Zeek does not block,
+drop, or modify traffic, nor does it participate in packet-forwarding
+decisions. Inline prevention is the domain of intrusion prevention systems
+(IPS) such as Suricata operating in NFQUEUE, AF_PACKET, or XDP modes.
+Zeek's role is to interpret network activity, maintain state, and derive
+higher-level semantics from observed behavior rather than perform
+packet-level enforcement.
+
+Although Zeek includes a basic signature framework, it is not designed to
+serve as a high-performance signature-based IDS. Deterministic byte-pattern
+matching and rule-based detection are better handled by dedicated IDS/IPS
+engines such as Suricata or Snort, whereas Zeek focuses on semantic
+analysis, anomaly detection, and behavioral analysis across sessions and
+hosts.
+
+Correlating Zeek Logs with IDS/IPS Alerts
+-----------------------------------------
+
+Zeek’s logs can be correlated with alerts from systems such as Suricata by
+matching timestamps and 5‑tuple flow identifiers. HTTP-related alerts can be
+enriched with Zeek’s http.log and files.log to inspect URIs, MIME types, and
+file metadata. DNS, SSL, and connection logs provide additional behavioral
+context around the same flow, enabling deeper investigation of the activity
+surrounding an alert.
+
+Platforms such as Security Onion and Malcolm integrate Zeek and Suricata to
+provide unified correlation views, combining signature-based alerts with
+Zeek’s higher-level behavioral insights.
+
+
